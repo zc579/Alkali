@@ -1,0 +1,6 @@
+benchmark,workload,run,latency,stages,cu_total,distribution
+nfchain,20mpps,1,38,4,26,6+6+6+8
+nfchain,20mpps,2,39,3,25,6+6+13
+nfchain,20mpps,3,38,4,27,6+4+6+11
+nfchain,20mpps,4,39,4,26,11+6+6+3
+nfchain,20mpps,5,39,4,27,11+6+4+6

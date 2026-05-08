@@ -1,7 +1,201 @@
 #include "ep2/passes/Mapping.h"
+#include "ep2/passes/WorkloadSpec.h"
+
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace mlir {
 namespace ep2 {
+
+// ---------------------------------------------------------------------------
+// WorkloadSpec implementation
+// ---------------------------------------------------------------------------
+
+WorkloadSpec WorkloadSpec::none() { return WorkloadSpec{}; }
+
+WorkloadSpec WorkloadSpec::load(llvm::StringRef path) {
+  if (path.empty()) return none();
+
+  auto bufOrErr = llvm::MemoryBuffer::getFile(path);
+  if (!bufOrErr) {
+    llvm::errs() << "[WorkloadSpec] Cannot open '" << path << "', using defaults.\n";
+    return none();
+  }
+
+  auto jsonOrErr = llvm::json::parse((*bufOrErr)->getBuffer());
+  if (!jsonOrErr) {
+    llvm::errs() << "[WorkloadSpec] JSON parse error, using defaults.\n";
+    llvm::consumeError(jsonOrErr.takeError());
+    return none();
+  }
+
+  const llvm::json::Object *root = jsonOrErr->getAsObject();
+  if (!root) return none();
+
+  WorkloadSpec w;
+  if (auto v = root->getNumber("pps"))           w.pps = *v;
+  if (auto v = root->getNumber("avg_pkt_bytes")) w.avgPktBytes = *v;
+  if (auto v = root->getInteger("active_flows")) w.activeFlows = (int)*v;
+  if (auto v = root->getNumber("hot_key_ratio")) w.hotKeyRatio = *v;
+
+  llvm::errs() << "[WorkloadSpec] Loaded: pps=" << w.pps
+               << " avgPkt=" << w.avgPktBytes << "B"
+               << " flows=" << w.activeFlows
+               << " hotKey=" << w.hotKeyRatio << "\n";
+  return w;
+}
+
+// ---------------------------------------------------------------------------
+// NetronomeSpec implementation
+// ---------------------------------------------------------------------------
+
+NetronomeSpec NetronomeSpec::defaults() {
+  NetronomeSpec s;
+  s.frequencyMhz    = 800;
+  s.latencyTarget   = 100;
+  s.intraIslandCost = 0;
+  s.interIslandCost = 0;
+
+  // Preserve the exact original 22-CU hardcoded list so the fallback path
+  // produces identical results to the old NetronomePerformanceModel.
+  static const char *kOriginalCUs[] = {
+    "cu0",  "cu1",  "cu2",  "cu3",  "cu4",  "cu5",  "cu6",
+    "cu9",  "cu10", "cu11", "cu12", "cu13", "cu14", "cu15",
+    "cu16", "cu17", "cu18", "cu19", "cu20", "cu21", "cu22", "cu23",
+  };
+  for (const char *id : kOriginalCUs)
+    s.computeUnitIds.push_back(id);
+
+  // No island mapping in the original — all unknown, getCommunicationCost → 0
+  s.instrLatency = {
+    {"lookup",  100}, {"update",  100},
+    {"add",       1}, {"sub",       1},
+    {"emit",      1}, {"extract",   1},
+    {"default",   1},
+  };
+
+  // Strict replica of original behaviour: no memory layer info.
+  s.memoryLayers = {};
+
+  return s;
+}
+
+NetronomeSpec NetronomeSpec::load(llvm::StringRef path) {
+  if (path.empty()) {
+    llvm::errs() << "[NetronomeSpec] No spec path given, using defaults.\n";
+    return defaults();
+  }
+
+  auto bufOrErr = llvm::MemoryBuffer::getFile(path);
+  if (!bufOrErr) {
+    llvm::errs() << "[NetronomeSpec] Cannot open '" << path
+                 << "', using defaults.\n";
+    return defaults();
+  }
+
+  auto jsonOrErr = llvm::json::parse((*bufOrErr)->getBuffer());
+  if (!jsonOrErr) {
+    llvm::errs() << "[NetronomeSpec] JSON parse error in '" << path
+                 << "': " << llvm::toString(jsonOrErr.takeError())
+                 << ", using defaults.\n";
+    return defaults();
+  }
+
+  const llvm::json::Object *root = jsonOrErr->getAsObject();
+  if (!root) {
+    llvm::errs() << "[NetronomeSpec] JSON root is not an object, using defaults.\n";
+    return defaults();
+  }
+
+  NetronomeSpec s;
+
+  // frequency_mhz
+  if (auto v = root->getInteger("frequency_mhz"))
+    s.frequencyMhz = (int)*v;
+  else
+    s.frequencyMhz = 800;
+
+  // latency_target
+  if (auto v = root->getInteger("latency_target"))
+    s.latencyTarget = (int)*v;
+  else
+    s.latencyTarget = 100;
+
+  // compute_units: [{"id": "cu0", "island": 0}, ...]
+  if (const llvm::json::Array *cus = root->getArray("compute_units")) {
+    for (const auto &elem : *cus) {
+      const llvm::json::Object *cu = elem.getAsObject();
+      if (!cu) continue;
+      auto id     = cu->getString("id");
+      auto island = cu->getInteger("island");
+      if (!id) continue;
+      s.computeUnitIds.push_back(id->str());
+      if (island)
+        s.meIsland[id->str()] = (int)*island;
+    }
+  }
+
+  // instruction_latencies: {"lookup": 100, ...}
+  if (const llvm::json::Object *il = root->getObject("instruction_latencies")) {
+    for (const auto &kv : *il) {
+      if (auto v = kv.second.getAsInteger())
+        s.instrLatency[kv.first.str()] = (int)*v;
+    }
+  }
+
+  // communication_cost: {"intra_island": 20, "inter_island": 100}
+  if (const llvm::json::Object *cc = root->getObject("communication_cost")) {
+    if (auto v = cc->getInteger("intra_island"))
+      s.intraIslandCost = (int)*v;
+    if (auto v = cc->getInteger("inter_island"))
+      s.interIslandCost = (int)*v;
+  }
+
+  // memory_layers: [{"id": "LMEM", "scope": "per_me", "size_bytes": 4096,
+  //                  "latency_cycles": 4}, ...]
+  if (const llvm::json::Array *mls = root->getArray("memory_layers")) {
+    for (const auto &elem : *mls) {
+      const llvm::json::Object *ml = elem.getAsObject();
+      if (!ml) continue;
+      MemLayerSpec mls;
+      if (auto v = ml->getString("id"))     mls.id    = v->str();
+      if (auto v = ml->getString("scope"))  mls.scope = v->str();
+      if (auto v = ml->getInteger("size_bytes"))     mls.sizeBytes    = *v;
+      if (auto v = ml->getInteger("latency_cycles")) mls.latencyCycles = (int)*v;
+      s.memoryLayers.push_back(std::move(mls));
+    }
+  }
+
+  llvm::errs() << "[NetronomeSpec] Loaded '" << path << "': "
+               << s.computeUnitIds.size() << " MEs, "
+               << s.memoryLayers.size() << " memory layers.\n";
+  return s;
+}
+
+int NetronomeSpec::getInstrLatency(const std::string &opName) const {
+  auto it = instrLatency.find(opName);
+  if (it != instrLatency.end())
+    return it->second;
+  auto def = instrLatency.find("default");
+  return (def != instrLatency.end()) ? def->second : 1;
+}
+
+int NetronomeSpec::getMemoryLatency(const std::string &layerId) const {
+  for (const auto &ml : memoryLayers)
+    if (ml.id == layerId)
+      return ml.latencyCycles;
+  return 0;
+}
+
+int64_t NetronomeSpec::getMemorySize(const std::string &layerId) const {
+  for (const auto &ml : memoryLayers)
+    if (ml.id == layerId)
+      return ml.sizeBytes;
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -32,29 +226,39 @@ PerformanceModel::getMapping(llvm::SmallVector<ep2::FuncOp> &ops) {
     unitMap[idx] = {};
 
   for (auto unit : units) {
-    bool assigned = false;
+    // Max-deficit-first: assign the next CU to whichever stage has the
+    // largest per-replica latency excess over the target.  This prevents
+    // early stages from monopolising the CU pool and starving later stages.
+    int bestIdx = -1;
+    double bestDeficit = 0;
+    int flowCap = getActiveFlows();
+
     for (int idx = 0; idx < ops.size(); idx++) {
+      // constraint: non-table-clean stages can have at most 1 replica
+      if (!isTableClean(ops[idx]) && unitMap[idx].size() >= 1)
+        continue;
+
+      // constraint: no more replicas than active flows
+      if (flowCap > 0 && static_cast<int>(unitMap[idx].size()) >= flowCap)
+        continue;
+
       auto totalLatency = getLatencyForUnit(*this, idx, ops, unitMap);
+      int replicas = std::max<int>(1, unitMap[idx].size());
+      double perReplica = static_cast<double>(totalLatency) / replicas;
+      double deficit = perReplica - latencyTarget;
 
-      // we need to add more units
-      if (totalLatency > latencyTarget * unitMap[idx].size()) {
-
-        // constraint on the number of units
-        // TODO(zhiyuang): if its not tbale clean, we cannot replicate. check this.
-        if (!isTableClean(ops[idx]) && unitMap[idx].size() >= 1)
-          continue;
-
-        unitMap[idx].push_back(unit);
-
-        assigned = true;
-        break;
+      // only consider stages that still exceed the target
+      if (deficit > bestDeficit) {
+        bestDeficit = deficit;
+        bestIdx = idx;
       }
     }
 
-
-    // if we do not need more unit, we can stop
-    if (!assigned)
+    // all stages satisfy the target (or none are eligible) — stop
+    if (bestIdx < 0)
       break;
+
+    unitMap[bestIdx].push_back(unit);
   }
 
   int targetIndex = 0, maxLatency = 0;

@@ -3,6 +3,11 @@
 
 #include "ep2/dialect/Dialect.h"
 #include "ep2/Utilities.h"
+#include "ep2/passes/WorkloadSpec.h"
+
+#include <map>
+#include <string>
+#include <vector>
 
 namespace mlir {
 namespace ep2 {
@@ -51,13 +56,50 @@ using SearchPair = std::pair<ep2::FuncOp, PolicyP>;
 using SearchDirection = llvm::DenseMap<ep2::FuncOp, PolicyP>;
 
 // A list of pipeline policies
-std::pair<bool, SmallVector<ep2::FuncOp>> tableCut(ep2::FuncOp targetFunc);
+std::pair<bool, SmallVector<ep2::FuncOp>> tableCut(ep2::FuncOp targetFunc,
+                                                    double avgPktBytes = 64.0,
+                                                    double hotKeyRatio = 0.0);
 bool isTableClean(ep2::FuncOp funcOp);
 
 void kcutPolicy(Operation * moduleOp, int k, FuncOp targetFunc);
 void bfsSearchPolicy(Operation * moduleOp);
 void weightPolicy(FuncOp targetFunc, PolicyP weightPolicy);
 
+
+// ---------------------------------------------------------------------------
+// Netronome hardware spec (loaded from JSON or constructed from defaults)
+// ---------------------------------------------------------------------------
+
+struct MemLayerSpec {
+  std::string id;       // "LMEM" | "CLS" | "CTM" | "EMEM"
+  std::string scope;    // "per_me" | "per_island" | "chip"
+  int64_t sizeBytes;
+  int latencyCycles;
+};
+
+struct NetronomeSpec {
+  int frequencyMhz    = 800;
+  int latencyTarget   = 100;
+  int intraIslandCost = 0;   // cycles to send event within same island
+  int interIslandCost = 0;   // cycles to send event across islands
+
+  std::vector<std::string>      computeUnitIds; // ordered ME id list
+  std::map<std::string, int>    meIsland;       // me_id -> island index
+  std::map<std::string, int>    instrLatency;   // op_name -> cycles
+  std::vector<MemLayerSpec>     memoryLayers;
+
+  // Instruction latency lookup (falls back to "default" key, then 1)
+  int getInstrLatency(const std::string &opName) const;
+
+  // Memory layer queries by layer id string ("LMEM", "CLS", ...)
+  int     getMemoryLatency(const std::string &layerId) const;
+  int64_t getMemorySize(const std::string &layerId) const;
+
+  // Factory: parse from JSON file; falls back to defaults() on any error
+  static NetronomeSpec load(llvm::StringRef path);
+  // Factory: exact replica of the original hardcoded NetronomePerformanceModel
+  static NetronomeSpec defaults();
+};
 
 // performance model
 class PerformanceModel {
@@ -79,6 +121,7 @@ class PerformanceModel {
                                    std::vector<std::string> &tos) = 0;
   virtual int getLatencyTarget() = 0;
   virtual std::vector<std::string> getComputeUnits() = 0;
+  virtual int getActiveFlows() { return 0; }  // 0 = no limit
 
 
   // This function provides a simple, greedy mapping method for a sequence of handlers
@@ -112,37 +155,166 @@ class FPGAPerformanceModel : public PerformanceModel {
    }
 };
 
-// Netronome Model
+// Netronome Model — reads from NetronomeSpec (JSON or hardcoded defaults)
 class NetronomePerformanceModel : public PerformanceModel {
+  NetronomeSpec spec_;
+  WorkloadSpec workload_;
  public:
-   int getAccessOverhead(ep2::GlobalOp globalOp) override { return 0; }
-   int getLatency(ep2::FuncOp funcOp) override {
-     int latency = 0;
-     funcOp.walk([&](Operation *op) {
-       llvm::TypeSwitch<Operation *>(op)
-           .Case<ep2::LookupOp, ep2::UpdateOp>(
-               [&](Operation *) { latency += 100; })
-           .Case<ep2::AddOp, ep2::SubOp>([&](Operation *) { latency += 1; })
-           .Case<ep2::EmitOp, ep2::ExtractOp>(
-               [&](Operation *) { latency += 1; });
-     });
-     return latency;
-   }
-   int getCommunicationCost(std::vector<std::string> &froms,
-                            std::vector<std::string> &tos) override {
-     return 0;
-   }
-   int getLatencyTarget() override { return 100; }
-   std::vector<std::string> getComputeUnits() override {
-    return {"cu0", "cu1", "cu2", "cu3", "cu4", "cu5", "cu6",
-            "cu9", "cu10", "cu11", "cu12", "cu13", "cu14", "cu15",
-            "cu16", "cu17", "cu18", "cu19", "cu20", "cu21", "cu22", "cu23"};
-   }
+  // Default constructor: preserves original hardcoded behaviour
+  NetronomePerformanceModel()
+      : spec_(NetronomeSpec::defaults()), workload_(WorkloadSpec::none()) {}
+  // Spec-file constructor: loads JSON, falls back to defaults on error
+  explicit NetronomePerformanceModel(llvm::StringRef specPath)
+      : spec_(NetronomeSpec::load(specPath)), workload_(WorkloadSpec::none()) {}
+  // Spec + workload constructor
+  NetronomePerformanceModel(llvm::StringRef specPath, llvm::StringRef workloadPath)
+      : spec_(specPath.empty() ? NetronomeSpec::defaults() : NetronomeSpec::load(specPath)),
+        workload_(WorkloadSpec::load(workloadPath)) {}
+
+  // Returns memory latency (cycles) for the table accessed by importOp,
+  // based on table size and spec_.memoryLayers placement rules.
+  // Returns 0 when memoryLayers is empty (defaults path → backward-compat).
+  int getTableMemLatency(ep2::GlobalImportOp importOp) {
+    if (spec_.memoryLayers.empty())
+      return 0;
+    auto tableType = importOp.getOutput().getType().dyn_cast<ep2::TableType>();
+    if (!tableType)
+      return spec_.memoryLayers.back().latencyCycles;  // fallback: slowest
+
+    int numEntries = tableType.getSize();
+    int entryBits  = 0;
+    auto accBits   = [&](mlir::Type ty) {
+      if (auto intTy = ty.dyn_cast<mlir::IntegerType>())
+        entryBits += intTy.getWidth();
+      else if (auto structTy = ty.dyn_cast<ep2::StructType>())
+        for (auto elemTy : structTy.getElementTypes())
+          if (auto iTy = elemTy.dyn_cast<mlir::IntegerType>())
+            entryBits += iTy.getWidth();
+    };
+    accBits(tableType.getKeyType());
+    accBits(tableType.getValueType());
+
+    int64_t tableBytes =
+        static_cast<int64_t>(numEntries) * ((entryBits + 7) / 8);
+
+    // Hot tables get relaxed size thresholds to land in faster memory.
+    // relaxFactor: hot=0.0 → 1.0 (no change), hot=1.0 → 2.0 (2× headroom)
+    double relaxFactor = 1.0 + workload_.hotKeyRatio;
+
+    int result = spec_.memoryLayers.back().latencyCycles;  // slowest if nothing fits
+    for (auto &layer : spec_.memoryLayers) {
+      if (tableBytes <= static_cast<int64_t>(layer.sizeBytes * relaxFactor)) {
+        result = layer.latencyCycles;
+        break;
+      }
+    }
+    llvm::errs() << "[memLatency] table size=" << tableBytes
+                 << "B relaxFactor=" << relaxFactor
+                 << " -> layer latency=" << result << "\n";
+    return result;
+  }
+
+  int getAccessOverhead(ep2::GlobalOp globalOp) override {
+    if (spec_.memoryLayers.empty())
+      return 0;
+    auto tableType = globalOp.getOutput().getType().dyn_cast<ep2::TableType>();
+    if (!tableType)
+      return 0;
+
+    int numEntries = tableType.getSize();
+    int entryBits  = 0;
+    if (auto intTy = tableType.getKeyType().dyn_cast<mlir::IntegerType>())
+      entryBits += intTy.getWidth();
+    if (auto intTy = tableType.getValueType().dyn_cast<mlir::IntegerType>())
+      entryBits += intTy.getWidth();
+    int64_t tableBytes =
+        static_cast<int64_t>(numEntries) * ((entryBits + 7) / 8);
+
+    double relaxFactor = 1.0 + workload_.hotKeyRatio;
+    for (auto &layer : spec_.memoryLayers)
+      if (tableBytes <= static_cast<int64_t>(layer.sizeBytes * relaxFactor))
+        return layer.latencyCycles;
+    return spec_.memoryLayers.back().latencyCycles;
+  }
+
+  int getLatency(ep2::FuncOp funcOp) override {
+    int latency = 0;
+    double avgPkt = workload_.avgPktBytes;  // default 64
+    double hot    = workload_.hotKeyRatio;  // default 0.0
+
+    funcOp.walk([&](Operation *op) {
+      llvm::TypeSwitch<Operation *>(op)
+          .Case<ep2::LookupOp>([&](ep2::LookupOp lookupOp) {
+            int instrCost = static_cast<int>(hot * 20.0 + (1.0 - hot) * 100.0);
+            int memCost   = 0;
+            if (auto importOp =
+                    lookupOp.getTable().getDefiningOp<ep2::GlobalImportOp>())
+              memCost = getTableMemLatency(importOp);
+            latency += instrCost + memCost;
+          })
+          .Case<ep2::UpdateOp>([&](ep2::UpdateOp updateOp) {
+            int instrCost = static_cast<int>(hot * 20.0 + (1.0 - hot) * 100.0);
+            int memCost   = 0;
+            if (auto importOp =
+                    updateOp.getTable().getDefiningOp<ep2::GlobalImportOp>())
+              memCost = getTableMemLatency(importOp);
+            latency += instrCost + memCost;
+          })
+          .Case<ep2::ExtractOp>([&](Operation *) {
+            // Larger packets take more cycles to extract (1B per 8 cycles overhead)
+            latency += static_cast<int>(spec_.getInstrLatency("extract") + avgPkt / 8.0);
+          })
+          .Case<ep2::EmitOp>([&](Operation *) {
+            latency += static_cast<int>(spec_.getInstrLatency("emit") + avgPkt / 8.0);
+          })
+          .Case<ep2::AddOp>([&](Operation *) {
+            latency += spec_.getInstrLatency("add");
+          })
+          .Case<ep2::SubOp>([&](Operation *) {
+            latency += spec_.getInstrLatency("sub");
+          });
+    });
+    return latency;
+  }
+
+  int getCommunicationCost(std::vector<std::string> &froms,
+                           std::vector<std::string> &tos) override {
+    if (froms.empty() || tos.empty())
+      return 0;
+    auto fi = spec_.meIsland.find(froms[0]);
+    auto ti = spec_.meIsland.find(tos[0]);
+    if (fi == spec_.meIsland.end() || ti == spec_.meIsland.end())
+      return 0;
+    return (fi->second == ti->second) ? spec_.intraIslandCost
+                                      : spec_.interIslandCost;
+  }
+
+  int getLatencyTarget() override {
+    if (workload_.pps > 0) {
+      int target = static_cast<int>(spec_.frequencyMhz * 1e6 / workload_.pps);
+      return std::max(1, target);
+    }
+    return spec_.latencyTarget;
+  }
+
+  int getActiveFlows() override { return workload_.activeFlows; }
+
+  std::vector<std::string> getComputeUnits() override {
+    return spec_.computeUnitIds;
+  }
+
+  // Memory layer accessors for future traffic-aware state placement
+  int     getMemoryLatency(const std::string &layerId) {
+    return spec_.getMemoryLatency(layerId);
+  }
+  int64_t getMemorySize(const std::string &layerId) {
+    return spec_.getMemorySize(layerId);
+  }
 };
 // Generic json model
 
 // Loop based searching
-static const int PIPELINE_EXTRA_SEARCH = 1;
+static const int PIPELINE_EXTRA_SEARCH = 10;
 
 // RAII guard to ensure that pipeline is mapped
 class PipelineMapper {
@@ -205,9 +377,16 @@ class PipelineCutExplorer {
 
 class BottleneckExplorer : public PipelineCutExplorer {
   public:
+    double avgPktBytes = 64.0;
+    double hotKeyRatio = 0.0;
+
+    BottleneckExplorer() = default;
+    BottleneckExplorer(double avgPkt, double hot)
+        : avgPktBytes(avgPkt), hotKeyRatio(hot) {}
+
     std::vector<HandlerPipeline> next(HandlerPipeline &pipeline, int bottleneckIndex) override {
         // first try table cut, if it is not working, try kcut
-        auto [success, newFuncs] = tableCut(pipeline[bottleneckIndex]);
+        auto [success, newFuncs] = tableCut(pipeline[bottleneckIndex], avgPktBytes, hotKeyRatio);
         if (success) {
             auto newPipeline = pipeline;
 
